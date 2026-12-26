@@ -719,7 +719,14 @@
       this.auto = h('input', { type: 'checkbox', checked: localStorage.getItem('stremiosubs.autosync') !== 'off' });
       this.auto.addEventListener('change', () => {
         localStorage.setItem('stremiosubs.autosync', this.auto.checked ? 'on' : 'off');
-        if (!this.auto.checked) timing.stop();
+        if (!this.auto.checked) {
+          const job = timing.job;
+          timing.stop();
+          if (job && job.key === location.hash) {
+            if (!job.shown) handToStremio(job.sub);
+            job.say('Subtitles are on.');
+          }
+        }
       });
       this.status = h('div', { className: 'ssub-status' });
       this.status.setAttribute('role', 'status');
