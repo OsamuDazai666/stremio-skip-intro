@@ -28,6 +28,9 @@
   const MIN_SEGMENT_S = 3;
   const TICK_MS = 250;
   const INFO_POLL_MS = 1500;
+  const RETRY_MS = 12000; // TheIntroDB's rate limit clears after about 10s
+  const MAX_RETRIES = 2;
+  const CHAPTER_BYTES = 512 * 1024; // Matroska chapters sit before the first video data
 
   // Debug channel: the launcher's proxy (normal Stremio) can collect log lines in a file.
   const DEBUG = !!window.__SKIPINTRO_DEBUG;
@@ -168,6 +171,7 @@
       episode: si && typeof si.episode === 'number' ? si.episode : null,
       absEpisode: absEpisode,
       duration: knownDuration,
+      streamUrl: (st.stream && st.stream.type === 'Ready' && st.stream.content && st.stream.content.url) || null,
       hasNext: !!(nv && nv.deepLinks && nv.deepLinks.player),
     };
   }
@@ -650,11 +654,13 @@
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) if (v !== null && v !== undefined) qs.set(k, String(v));
     qs.set('duration_ms', String(Math.round(duration * 1000)));
+    qs.set('details', 'true'); // adds submission_count
     const headers = { Accept: 'application/json' };
     const key = String(settings.si_tidb_key || '').trim();
     if (key) headers.Authorization = 'Bearer ' + key;
     const res = await fetchJson(TIDB_API + '/media?' + qs.toString(), { headers });
     if (res.status === 429) warn('TheIntroDB rate limit reached', res.json && res.json.code);
+    if (res.status === 0 || res.status === 429 || res.status >= 500) return Object.assign([], { failed: true }); // worth a retry
     if (res.status !== 200 || !res.json) return [];
     const map = { intro: 'intro', recap: 'recap', credits: 'outro', preview: 'preview' };
     const out = [];
@@ -664,31 +670,128 @@
         const start = s.start_ms === null || s.start_ms === undefined ? 0 : s.start_ms / 1000;
         const end = s.end_ms === null || s.end_ms === undefined ? duration : s.end_ms / 1000;
         if (start === 0 && end === 0) continue;
-        out.push({ type, start, end, source: 'TheIntroDB' });
+        out.push({ type, start, end, source: 'TheIntroDB', votes: s.submission_count || 1 });
       }
     }
     return out;
   }
 
-  /** Pick one segment per type by source priority, clean them up and link outro -> preview. */
-  function mergeSegments(lists, duration) {
-    const chosen = {};
-    for (const list of lists) {
-      for (const s of list) {
-        if (chosen[s.type]) continue;
-        const start = Math.max(0, Math.min(s.start, duration));
-        const end = Math.max(0, Math.min(s.end, duration));
-        if (end - start < MIN_SEGMENT_S) continue;
-        chosen[s.type] = { type: s.type, start, end, source: s.source };
+  /** Chapter start times (seconds) from the first bytes of a Matroska file; [] for anything else. */
+  function parseMkvChapters(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const starts = [];
+    const walk = (pos, end) => {
+      while (pos < end) {
+        const idLen = Math.clz32(bytes[pos]) - 23;
+        if (idLen > 4 || pos + idLen >= end) return;
+        let id = 0;
+        for (let i = 0; i < idLen; i++) id = id * 256 + bytes[pos + i];
+        pos += idLen;
+        const sizeLen = Math.clz32(bytes[pos]) - 23;
+        if (sizeLen > 8 || pos + sizeLen > end) return;
+        let size = bytes[pos] & (0xff >> sizeLen);
+        for (let i = 1; i < sizeLen; i++) size = size * 256 + bytes[pos + i];
+        pos += sizeLen;
+        if (id === 0x1f43b675) return; // Cluster: video data starts here
+        // Segment, Chapters, EditionEntry, ChapterAtom
+        if (id === 0x18538067 || id === 0x1043a770 || id === 0x45b9 || id === 0xb6) walk(pos, Math.min(end, pos + size));
+        else if (id === 0x91 && size <= 8 && pos + size <= end) { // ChapterTimeStart, nanoseconds
+          let ns = 0;
+          for (let i = 0; i < size; i++) ns = ns * 256 + view.getUint8(pos + i);
+          starts.push(ns / 1e9);
+        }
+        pos += size;
+      }
+    };
+    if (bytes.length > 4 && view.getUint32(0) === 0x1a45dfa3) walk(0, bytes.length);
+    return [...new Set(starts)].sort((x, y) => x - y);
+  }
+
+  async function fetchChapters(url) {
+    if (!/^https?:/.test(url || '')) return [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const res = await fetch(url, { headers: { Range: 'bytes=0-' + (CHAPTER_BYTES - 1) }, signal: ctrl.signal });
+      if (res.status !== 206) return []; // no range support: don't download the whole file
+      return parseMkvChapters(new Uint8Array(await res.arrayBuffer()));
+    } catch (_) {
+      return []; // e.g. a host without CORS: keep the times as they are
+    } finally {
+      clearTimeout(timer);
+      ctrl.abort();
+    }
+  }
+
+  /**
+   * TheIntroDB times often describe the streaming release. Disc releases can open with a
+   * "previously on" recap that the streaming release lacks, so everything after it is late.
+   * The file's chapters reveal that: the first one is the recap, and the credits chapter comes
+   * later than the listed credits by about the same amount. Nothing moves unless both agree.
+   */
+  function alignToChapters(list, chapters, duration) {
+    const near = (t, tol) => chapters.find((c) => Math.abs(c - t) <= tol);
+    const votes = (type) => list.filter((s) => s.type === type && isPlausible(s, duration)).sort((x, y) => y.votes - x.votes)[0];
+    let out = list;
+
+    const recap = chapters[1];
+    const credits = votes('outro');
+    if (recap >= 20 && recap <= 75 && credits && near(credits.start, 5) === undefined) {
+      // A boundary's new position, or undefined when no chapter confirms the move.
+      const moved = (t) => near(t + recap - 5, 6);
+      const outroStart = moved(credits.start);
+      if (outroStart !== undefined) {
+        const outroShift = outroStart - credits.start;
+        out = list.map((s) => {
+          if (!isPlausible(s, duration)) return s;
+          let shift = 0;
+          if (s.type === 'outro' || s.type === 'preview') shift = outroShift;
+          else if (s.type === 'intro' && near(s.end, 5) === undefined) shift = (moved(s.end) || s.end) - s.end;
+          if (!shift) return s;
+          return Object.assign({}, s, { start: s.start + shift, end: s.end >= duration - 3 ? s.end : s.end + shift, shift });
+        });
       }
     }
-    const segs = Object.values(chosen).sort((a, b) => a.start - b.start);
-    for (const s of segs) s.skipTo = s.end;
-    // Credits followed directly by a preview: skipping credits also skips the preview.
-    const outro = chosen.outro;
-    const preview = chosen.preview;
-    if (outro && preview && preview.start >= outro.start && preview.start - outro.end <= 2) outro.skipTo = Math.max(outro.end, preview.end);
-    for (const s of segs) s.isTail = s.skipTo >= duration - 3;
+
+    // An intro at the very start is sometimes filed as "credits". Use it when a chapter has the same length.
+    const misfiled = list.find((s) => s.type === 'outro' && s.start < 1 && s.end >= 30 && s.end <= 150);
+    if (misfiled && !votes('intro')) {
+      const i = [0, 1].find((n) => Math.abs(chapters[n + 1] - chapters[n] - misfiled.end) <= 6);
+      if (i !== undefined) out = out.concat({ type: 'intro', start: chapters[i], end: chapters[i + 1], source: misfiled.source, votes: misfiled.votes });
+    }
+    return out;
+  }
+
+  /** Credits and previews belong in the second half of the file, intros and recaps in the first. */
+  function isPlausible(s, duration) {
+    return s.type === 'outro' || s.type === 'preview' ? s.start >= duration / 2 : s.start < duration / 2;
+  }
+
+  /**
+   * Per type, use the first source that has it: its entry with the most votes, plus any other
+   * entry that doesn't overlap and has at least two votes (credits around a post-credits scene).
+   */
+  function mergeSegments(lists, duration) {
+    const segs = [];
+    const done = new Set();
+    for (const list of lists) {
+      const found = list
+        .map((s) => Object.assign({}, s, { start: Math.max(0, Math.min(s.start, duration)), end: Math.max(0, Math.min(s.end, duration)), votes: s.votes || 1 }))
+        .filter((s) => !done.has(s.type) && s.end - s.start >= MIN_SEGMENT_S && isPlausible(s, duration))
+        .sort((a, b) => b.votes - a.votes);
+      for (const s of found) {
+        const same = segs.filter((o) => o.type === s.type);
+        if (!same.length || (s.votes >= 2 && same.every((o) => s.end <= o.start || s.start >= o.end))) segs.push(s);
+        done.add(s.type);
+      }
+    }
+    segs.sort((a, b) => a.start - b.start);
+    for (const s of segs) {
+      s.skipTo = s.end;
+      // Credits followed directly by a preview: skipping credits also skips the preview.
+      if (s.type === 'outro') for (const p of segs) if (p.type === 'preview' && p.start >= s.start && p.start - s.end <= 2) s.skipTo = Math.max(s.skipTo, p.end);
+      s.isTail = s.skipTo >= duration - 3;
+    }
     return segs;
   }
 
@@ -716,9 +819,10 @@
       tidbAnimePromise = fetchTheIntroDB({ tvdb_id: anime.tvdb, season: anime.tvdbSeason, episode: anime.tvdbEpisode }, duration);
     }
 
-    const [ani, tidb, tidbAnime] = await Promise.all([aniPromise, tidbPromise, tidbAnimePromise]);
-    const segments = mergeSegments([ani, tidb, tidbAnime], duration);
-    return { segments, ids: q, anime };
+    const chaptersPromise = useTidb ? fetchChapters(info.streamUrl) : Promise.resolve([]);
+    const [ani, tidb, tidbAnime, chapters] = await Promise.all([aniPromise, tidbPromise, tidbAnimePromise, chaptersPromise]);
+    const segments = mergeSegments([ani, alignToChapters(tidb, chapters, duration), alignToChapters(tidbAnime, chapters, duration)], duration);
+    return { segments, ids: q, anime, chapters, failed: !!(tidb.failed || tidbAnime.failed) };
   }
 
   // ---------------------------------------------------------------------------
@@ -981,7 +1085,7 @@
       }
     },
 
-    async load(info, duration) {
+    async load(info, duration, attempt = 0) {
       const req = ++this.reqId;
       this.loading = true;
       try {
@@ -989,6 +1093,9 @@
         if (req !== this.reqId) return;
         this.segments = result.segments;
         this.lastResult = result;
+        if (result.failed && attempt < MAX_RETRIES) {
+          setTimeout(() => { if (req === this.reqId) this.load(info, duration, attempt + 1); }, RETRY_MS);
+        }
         log('segments for', info.name || info.videoId, info.videoId, result.anime ? '(MAL ' + result.anime.mal + ' ep ' + result.anime.ep + ')' : '', result.segments);
       } catch (e) {
         warn('failed to load segments', e);
@@ -1163,7 +1270,7 @@
       segments: controller.segments,
     }),
     // Exposed for debugging and tests.
-    _internals: { MpvBridge, parseVideoId, buildAnimeIndex, resolveAnime, mergeSegments, resolveSegments, fetchAniSkip, fetchTheIntroDB, AnimeMap },
+    _internals: { MpvBridge, parseVideoId, buildAnimeIndex, resolveAnime, mergeSegments, parseMkvChapters, alignToChapters, resolveSegments, fetchAniSkip, fetchTheIntroDB, AnimeMap },
   };
 
   initSettings()

@@ -217,7 +217,7 @@ AniSkip times are matched to your file's length, within ±30 s, so a release of 
 
 ## Development
 
-There's no build step: each plugin is one plain JS file. Test the subtitles plugin's file repair and ranking with `node --test test/subtitles.test.js`.
+There's no build step: each plugin is one plain JS file. Test the subtitles plugin's file repair and ranking with `node --test test/subtitles.test.js`. Test the skip times with `node --test test/skip-intro.test.js`.
 
 `test/harness.html` fakes Stremio's player DOM and core state, so you can test the UI and the live lookups in a normal browser:
 
