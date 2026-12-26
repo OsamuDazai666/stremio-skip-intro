@@ -9,6 +9,7 @@
 #>
 $key = 'HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
 $flags = '--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=9334'
-New-Item -Path $key -Force | Out-Null
+# New-Item -Force on a key that exists deletes the settings of other apps in it.
+if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
 New-ItemProperty -Path $key -Name 'stremio-shell-ng.exe' -PropertyType String -Value $flags -Force | Out-Null
 Write-Host "Set $key\stremio-shell-ng.exe = $flags"

@@ -53,7 +53,8 @@
     Say '(It adds one setting that only affects Stremio.)' DarkGray
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $path = "Registry::HKEY_USERS\$sid\$policyKey"
-    $cmd = "New-Item -Path '$path' -Force | Out-Null; New-ItemProperty -Path '$path' -Name 'stremio-shell-ng.exe' -PropertyType String -Value '$flags' -Force | Out-Null"
+    # New-Item -Force on a key that exists deletes the settings of other apps in it.
+    $cmd = "if (-not (Test-Path '$path')) { New-Item -Path '$path' -Force | Out-Null }; New-ItemProperty -Path '$path' -Name 'stremio-shell-ng.exe' -PropertyType String -Value '$flags' -Force | Out-Null"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
     try {
       Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile', '-EncodedCommand', $encoded
