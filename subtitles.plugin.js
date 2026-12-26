@@ -67,8 +67,8 @@
     const cues = [];
     starts.forEach((at, i) => {
       let end = i + 1 < starts.length ? starts[i + 1] : lines.length;
-      // A number directly above the next timing line is that cue's index, not speech.
-      if (end < lines.length && end - 1 > at && /^\s*\d+\s*$/.test(lines[end - 1])) end--;
+      // Keep a number if it is the only line between two timestamps.
+      if (end < lines.length && end > at + 2 && /^\s*\d+\s*$/.test(lines[end - 1])) end--;
       const body = lines.slice(at + 1, end).map((l) => l.trim()).filter(Boolean);
       const m = lines[at].match(TIMING);
       if (body.length) cues.push(srtTime(m[1]) + ' --> ' + srtTime(m[2]) + '\n' + body.join('\n') + '\n');

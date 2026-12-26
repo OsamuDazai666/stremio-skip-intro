@@ -33,6 +33,10 @@ test('a spoken number is kept as text', () => {
 test('a spoken number in an unnumbered file is kept', () => {
   assert.match(prep('00:00:01,000 --> 00:00:02,000\n42\n\n00:00:03,000 --> 00:00:04,000\nHi\n').text, /02,000\n42\n/);
 });
+test('a number alone between two timing lines is speech', () => {
+  assert.equal(prep('00:01 --> 00:02\n42\n00:03 --> 00:04\n7\n').text,
+    '1\n00:00:01,000 --> 00:00:02,000\n42\n\n2\n00:00:03,000 --> 00:00:04,000\n7\n');
+});
 test('legacy encodings use the chosen language', () => {
   assert.equal(decodeText(Uint8Array.from([0xcf, 0xf0, 0xe8]), 'rus'), 'При');
   assert.equal(decodeText(Uint8Array.from([0xe3, 0xd1]), 'ara'), 'مر');
