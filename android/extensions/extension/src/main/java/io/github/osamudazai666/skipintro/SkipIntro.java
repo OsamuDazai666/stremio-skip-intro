@@ -16,8 +16,8 @@ import android.util.Log;
 public final class SkipIntro {
     static final String TAG = "SkipIntro";
 
-    /** Video id of the player state seen last, for example "tt22248376:1:27". */
-    private static volatile String currentVideoId;
+    /** {@link PlayerInfo#key()} of the player state seen last. */
+    private static volatile String currentKey;
     /** Whether the account had Stremio Premium the last time the player asked. */
     private static volatile boolean premium;
 
@@ -29,10 +29,10 @@ public final class SkipIntro {
         try {
             PlayerInfo info = PlayerInfo.read(player);
             if (info == null) {
-                currentVideoId = null;
+                currentKey = null;
                 return;
             }
-            currentVideoId = info.videoId;
+            currentKey = info.key();
             Lookup.request(info);
         } catch (Throwable t) {
             Log.w(TAG, "onPlayer failed", t);
@@ -46,7 +46,7 @@ public final class SkipIntro {
      */
     public static Object introOutro(Object original) {
         try {
-            Lookup.Times times = Lookup.get(currentVideoId);
+            Lookup.Times times = Lookup.get(currentKey);
             if (times == null || times.isEmpty()) return original;
             if (premium && original != null && Models.getIntro(original) != null) return original;
             Object ours = Models.newIntroOutro(original, times);
@@ -68,7 +68,7 @@ public final class SkipIntro {
                                  Object seriesInfo, Object nextVideo, boolean binge,
                                  Object onSkipIntro, Object onNext, Object onDismiss) {
         try {
-            Lookup.Times times = Lookup.get(currentVideoId);
+            Lookup.Times times = Lookup.get(currentKey);
             final boolean recap = times != null && times.introIsRecap;
             MAIN.post(() -> {
                 try {
@@ -90,7 +90,7 @@ public final class SkipIntro {
     public static boolean allowOverlay(boolean isPremium) {
         try {
             if (isPremium) return true;
-            Lookup.Times times = Lookup.get(currentVideoId);
+            Lookup.Times times = Lookup.get(currentKey);
             return times != null && !times.isEmpty();
         } catch (Throwable t) {
             Log.w(TAG, "allowOverlay failed", t);
@@ -106,7 +106,7 @@ public final class SkipIntro {
         try {
             premium = isPremium;
             if (isPremium) return true;
-            Lookup.Times times = Lookup.get(currentVideoId);
+            Lookup.Times times = Lookup.get(currentKey);
             return times != null && !times.isEmpty();
         } catch (Throwable t) {
             Log.w(TAG, "allow failed", t);

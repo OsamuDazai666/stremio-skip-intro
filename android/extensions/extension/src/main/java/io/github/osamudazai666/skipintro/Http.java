@@ -45,6 +45,27 @@ final class Http {
         }
     }
 
+    /** The first {@code max} bytes of a file, or null when the server does not support ranges. */
+    static byte[] head(String url, int max, int timeoutMs) throws IOException {
+        HttpURLConnection c = open(url, timeoutMs);
+        c.setRequestProperty("Accept", "*/*");
+        c.setRequestProperty("Range", "bytes=0-" + (max - 1));
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        try {
+            if (c.getResponseCode() != 206) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while (out.size() < max && System.currentTimeMillis() < deadline
+                    && (n = in.read(buf, 0, Math.min(buf.length, max - out.size()))) > 0) out.write(buf, 0, n);
+                return out.toByteArray();
+            }
+        } finally {
+            c.disconnect();
+        }
+    }
+
     /** Downloads to a temporary file and renames it over {@code dest} only when complete. */
     static void download(String url, File dest, int timeoutMs) throws IOException {
         HttpURLConnection c = open(url, timeoutMs);

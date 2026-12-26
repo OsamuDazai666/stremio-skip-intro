@@ -27,12 +27,18 @@ final class Lookup {
     /** Wait this long for the core to report the file length before looking up without it. */
     private static final long WAIT_FOR_DURATION_MS = 8000;
     private static final long RETRY_AFTER_ERROR_MS = 60000;
+    /** The rate limits clear after about 10 seconds. */
+    private static final long RATE_LIMIT_WAIT_MS = 12000;
+    /** A file length that differs more than this from the one used before needs a new lookup. */
+    private static final long SAME_DURATION_MS = 2000;
 
     /** Times in milliseconds; -1 when absent. */
     static final class Times {
         long introStartMs = -1, introEndMs = -1, outroStartMs = -1, durationMs;
         /** The intro range is a recap ("previously on"), with no opening after it. */
         boolean introIsRecap;
+        /** A source failed, so look again after this time, which may find more; 0 when all answered. */
+        long retryAfterMs;
         String source = "";
 
         boolean isEmpty() {
@@ -45,24 +51,46 @@ final class Lookup {
         }
     }
 
-    private static final class Segment {
+    static final class Segment {
         final String type;
         final double start, end;
         final String source;
+        /** How many people submitted these times. */
+        final int votes;
 
-        Segment(String type, double start, double end, String source) {
+        Segment(String type, double start, double end, String source, int votes) {
             this.type = type;
             this.start = start;
             this.end = end;
             this.source = source;
+            this.votes = votes;
+        }
+
+        boolean isLate() {
+            return type.equals("outro") || type.equals("preview");
+        }
+
+        /** Credits and previews belong in the second half of the file, intros and recaps in the first. */
+        boolean isPlausible(double duration) {
+            if (duration <= 0) return !isLate() || start >= 1;
+            return isLate() == (start >= duration / 2);
         }
     }
 
-    private static final Times EMPTY = new Times();
+    private static final class RateLimited extends java.io.IOException {
+        RateLimited(String url) {
+            super("rate limited by " + url);
+        }
+    }
+
+    private interface Source {
+        List<Segment> fetch() throws Exception;
+    }
+
     private static final Map<String, Times> results = new ConcurrentHashMap<>();
     private static final Map<String, Long> pending = new ConcurrentHashMap<>();
     private static final Map<String, Long> firstSeen = new ConcurrentHashMap<>();
-    private static final Map<String, Long> failed = new ConcurrentHashMap<>();
+    private static final Map<String, Long> retryAt = new ConcurrentHashMap<>();
     private static final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "SkipIntro-lookup");
         t.setDaemon(true);
@@ -72,19 +100,23 @@ final class Lookup {
     private Lookup() {
     }
 
-    static Times get(String videoId) {
-        if (videoId == null) return null;
-        Times t = results.get(videoId);
-        return t == EMPTY ? null : t;
+    static Times get(String key) {
+        if (key == null) return null;
+        Times t = results.get(key);
+        return t == null || t.isEmpty() ? null : t;
     }
 
     /** Starts a lookup for this video if none was made yet. Cheap; called for every player state. */
     static void request(PlayerInfo info) {
-        final String key = info.videoId;
-        if (results.containsKey(key) || pending.containsKey(key)) return;
+        final String key = info.key();
+        if (pending.containsKey(key)) return;
+        // The length can be missing at first, or be the one of a release that was watched before.
+        Times known = results.get(key);
+        if (known != null && known.retryAfterMs == 0
+            && (info.durationMs <= 0 || Math.abs(info.durationMs - known.durationMs) <= SAME_DURATION_MS)) return;
         long now = System.currentTimeMillis();
-        Long failedAt = failed.get(key);
-        if (failedAt != null && now - failedAt < RETRY_AFTER_ERROR_MS) return;
+        Long retry = retryAt.get(key);
+        if (retry != null && now < retry) return;
 
         // The core reports the file length a moment after playback starts; AniSkip uses it to
         // pick times recorded on a release of the same length.
@@ -93,19 +125,21 @@ final class Lookup {
             firstSeen.put(key, now);
             seen = now;
         }
-        if (info.durationMs <= 0 && now - seen < WAIT_FOR_DURATION_MS) return;
+        if ((info.durationMs <= 0 || info.streamUrl == null) && now - seen < WAIT_FOR_DURATION_MS) return;
 
         pending.put(key, now);
         final PlayerInfo snapshot = info;
         executor.execute(() -> {
             try {
                 Times t = resolve(snapshot);
-                results.put(key, t.isEmpty() ? EMPTY : t);
-                failed.remove(key);
-                Log.i(SkipIntro.TAG, key + " -> " + (t.isEmpty() ? "no timestamps" : t.toString()));
+                // An incomplete answer must not replace times that were found before.
+                if (t.retryAfterMs == 0 || get(key) == null) results.put(key, t);
+                if (t.retryAfterMs > 0) retryAt.put(key, System.currentTimeMillis() + t.retryAfterMs);
+                else retryAt.remove(key);
+                Log.i(SkipIntro.TAG, snapshot.videoId + " -> " + (t.isEmpty() ? "no timestamps" : t.toString()));
             } catch (Throwable e) {
-                failed.put(key, System.currentTimeMillis());
-                Log.w(SkipIntro.TAG, "lookup failed for " + key, e);
+                retryAt.put(key, System.currentTimeMillis() + RETRY_AFTER_ERROR_MS);
+                Log.w(SkipIntro.TAG, "lookup failed for " + snapshot.videoId, e);
             } finally {
                 pending.remove(key);
             }
@@ -129,11 +163,15 @@ final class Lookup {
             tidbParams.put("episode", q.episode);
         }
 
+        // One source that fails must not hide what the others know.
+        List<Exception> errors = new ArrayList<>();
         List<Segment> tidb = new ArrayList<>();
-        if (tidbParams != null) tidb = fetchTheIntroDB(tidbParams, duration);
+        if (tidbParams != null) {
+            final Map<String, Object> p = tidbParams;
+            tidb = fetch(() -> fetchTheIntroDB(p, duration), errors);
+        }
 
         List<Segment> ani = new ArrayList<>();
-        List<Segment> tidbAnime = new ArrayList<>();
         AnimeMap map = AnimeMap.get();
         AnimeMap.Match anime = map != null ? map.resolve(q) : null;
         if (anime == null && q.mal > 0) {
@@ -142,21 +180,36 @@ final class Lookup {
             anime.ep = q.episode > 0 ? q.episode : 1;
         }
         if (anime != null && anime.mal > 0 && anime.ep > 0) {
-            ani = fetchAniSkip(anime.mal, anime.ep, duration);
+            final AnimeMap.Match a = anime;
+            ani = fetch(() -> fetchAniSkip(a.mal, a.ep, duration), errors);
         }
         if (tidbParams == null && anime != null && anime.tvdb > 0) {
             Map<String, Object> p = new HashMap<>();
             p.put("tvdb_id", anime.tvdb);
             p.put("season", anime.tvdbSeason);
             p.put("episode", anime.tvdbEpisode);
-            tidbAnime = fetchTheIntroDB(p, duration);
+            tidb = fetch(() -> fetchTheIntroDB(p, duration), errors);
         }
+        if (!tidb.isEmpty() && duration > 0) tidb = Chapters.align(tidb, Chapters.fetch(info.streamUrl), duration);
 
         List<List<Segment>> lists = new ArrayList<>();
         lists.add(ani);
         lists.add(tidb);
-        lists.add(tidbAnime);
-        return toTimes(merge(lists, duration), info.durationMs);
+        Times t = toTimes(merge(lists, duration), info.durationMs);
+        for (Exception e : errors) {
+            t.retryAfterMs = Math.max(t.retryAfterMs, e instanceof RateLimited ? RATE_LIMIT_WAIT_MS : RETRY_AFTER_ERROR_MS);
+        }
+        return t;
+    }
+
+    private static List<Segment> fetch(Source source, List<Exception> errors) {
+        try {
+            return source.fetch();
+        } catch (Exception e) {
+            Log.w(SkipIntro.TAG, "source failed", e);
+            errors.add(e);
+            return new ArrayList<>();
+        }
     }
 
     private static List<Segment> fetchAniSkip(int mal, int ep, double duration) throws Exception {
@@ -197,7 +250,7 @@ final class Lookup {
         }
         for (Map.Entry<String, JSONObject> e : best.entrySet()) {
             JSONObject interval = e.getValue().getJSONObject("interval");
-            out.add(new Segment(e.getKey(), interval.getDouble("startTime"), interval.getDouble("endTime"), "AniSkip"));
+            out.add(new Segment(e.getKey(), interval.getDouble("startTime"), interval.getDouble("endTime"), "AniSkip", 1));
         }
         return out;
     }
@@ -218,12 +271,10 @@ final class Lookup {
     }
 
     private static List<Segment> fetchTheIntroDB(Map<String, Object> params, double duration) throws Exception {
-        StringBuilder url = new StringBuilder(TIDB_API).append("/media?");
-        boolean first = true;
+        // "details" adds submission_count.
+        StringBuilder url = new StringBuilder(TIDB_API).append("/media?details=true");
         for (Map.Entry<String, Object> e : params.entrySet()) {
-            if (!first) url.append('&');
-            first = false;
-            url.append(e.getKey()).append('=').append(URLEncoder.encode(String.valueOf(e.getValue()), "UTF-8"));
+            url.append('&').append(e.getKey()).append('=').append(URLEncoder.encode(String.valueOf(e.getValue()), "UTF-8"));
         }
         if (duration > 0) url.append("&duration_ms=").append(Math.round(duration * 1000));
 
@@ -246,7 +297,7 @@ final class Lookup {
                     end = s.optDouble("end_ms", 0) / 1000.0;
                 }
                 if (start == 0 && end == 0) continue;
-                out.add(new Segment(f[1], start, end, "TheIntroDB"));
+                out.add(new Segment(f[1], start, end, "TheIntroDB", Math.max(1, s.optInt("submission_count", 1))));
             }
         }
         return out;
@@ -255,19 +306,22 @@ final class Lookup {
     /** GETs JSON. AniSkip answers 404 when it has nothing, which is not an error. */
     private static JSONObject json(String url, boolean notFoundIsEmpty) throws Exception {
         Http.Response res = Http.get(url, 10000);
+        if (res.status == 429) throw new RateLimited(url);
         if (res.status == 200) return new JSONObject(res.body);
         if (res.status == 404 || res.status == 204) return null;
-        if (res.status == 429) Log.w(SkipIntro.TAG, "rate limited by " + url);
         if (notFoundIsEmpty && res.status < 500) return null;
         throw new java.io.IOException("HTTP " + res.status + " for " + url);
     }
 
-    /** One segment per type, first source wins; cleaned up like mergeSegments() in the plugin. */
-    private static Map<String, Segment> merge(List<List<Segment>> lists, double duration) {
+    /** One segment per type: the first source that has it, and there the entry with the most votes. */
+    static Map<String, Segment> merge(List<List<Segment>> lists, double duration) {
         Map<String, Segment> chosen = new HashMap<>();
         for (List<Segment> list : lists) {
+            Map<String, Segment> best = new HashMap<>();
             for (Segment s : list) {
-                if (chosen.containsKey(s.type)) continue;
+                if (chosen.containsKey(s.type) || !s.isPlausible(duration)) continue;
+                Segment prev = best.get(s.type);
+                if (prev != null && prev.votes >= s.votes) continue;
                 double start = Math.max(0, s.start);
                 double end = Math.max(0, s.end);
                 if (duration > 0) {
@@ -275,8 +329,9 @@ final class Lookup {
                     end = Math.min(end, duration);
                 }
                 if (end - start < MIN_SEGMENT_S) continue;
-                chosen.put(s.type, new Segment(s.type, start, end, s.source));
+                best.put(s.type, new Segment(s.type, start, end, s.source, s.votes));
             }
+            chosen.putAll(best);
         }
         return chosen;
     }

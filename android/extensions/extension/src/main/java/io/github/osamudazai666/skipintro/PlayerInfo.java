@@ -17,6 +17,13 @@ final class PlayerInfo {
     int absEpisode = -1;
     /** Length of the file in milliseconds once the core knows it, or 0. */
     long durationMs;
+    /** Address of the file being played, or null while it is loading or when it has none. */
+    String streamUrl;
+
+    /** Identifies this video in this file: the times can differ between releases. */
+    String key() {
+        return videoId + " " + streamUrl;
+    }
 
     static PlayerInfo read(Object player) {
         if (player == null) return null;
@@ -41,6 +48,9 @@ final class PlayerInfo {
         if (state != null && id.equals(Models.string(state, "getVideoId"))) {
             info.durationMs = Math.max(0, Models.number(state, "getDuration", 0));
         }
+
+        Object stream = Models.call(Models.call(player, "getStream"), "getReady");
+        info.streamUrl = Models.string(Models.call(stream, "getUrl"), "getUrl");
 
         info.absEpisode = absoluteEpisode(player, id);
         return info;
