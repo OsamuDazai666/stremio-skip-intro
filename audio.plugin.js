@@ -1181,7 +1181,8 @@
         this.el.addEventListener(ev, (e) => e.stopPropagation());
       }
       host.appendChild(this.el);
-      if (this.releases.length) {
+      // A search cut short by closing the panel starts again, unless a release from it is in use.
+      if (this.releases.length && (this.searched || player.search)) {
         this.render();
         this.say(...this.message);
       } else this.search();
@@ -1209,6 +1210,8 @@
     async search() {
       const req = ++this.request;
       const stale = () => req !== this.request;
+      this.searched = false;
+      this.releases = [];
       this.say('Looking for other releases…');
       try {
         const video = await currentVideo();
@@ -1245,6 +1248,7 @@
           this.render();
         }));
         if (stale()) return;
+        this.searched = true;
         if (!this.releases.length) this.say(failed ? 'Your stream addons couldn’t be reached. Check your connection and open this panel again.' : 'No other releases found for this video.', !!failed);
         else this.say(this.groups.some((g) => g.light.length) ? '' : 'None of the other releases found say they have audio in another language and are small enough for your internet.');
       } catch (e) {
